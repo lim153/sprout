@@ -1,0 +1,13 @@
+# Arduino / PlatformIO build output
+build/
+.pio/
+*.bin
+*.elf
+# editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+# slicer output
+*.gcode
+*.gcode.3mf
