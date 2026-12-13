@@ -34,7 +34,8 @@
 #include "web_ui.h"
 
 // ------------------------------ pins ---------------------------------
-const int PIN_TFT_CS = 4, PIN_TFT_DC = 21, PIN_TFT_RST = 20, PIN_TFT_BL = 32;
+const int PIN_TFT_CS = 4, PIN_TFT_DC = 21, PIN_TFT_BL = 32;
+const int PIN_TFT_RST = -1;   // NULLLAB 2.0" screen: reset is handled on its board (was 20 for the Adafruit screen)
 const int PIN_TFT_SCK = 5, PIN_TFT_MOSI = 19;
 const int PIN_SERVO = 25, PIN_SERVO_FB = 39, PIN_BOOST_EN = 13;
 const int PIN_BUZZER = 26, PIN_TOUCH = 27;
@@ -47,7 +48,9 @@ const int PIN_VBAT = 35;                  // Feather battery monitor (half of VB
 const int FB_MV_30 = 1015, FB_MV_150 = 2357;   // servo feedback at 30 and 150 degrees
 const char* AP_SSID = "Sprout";
 const char* AP_PASS = "sprout123";             // at least 8 characters
-const int HEAD_MIN = 30, HEAD_MAX = 150;        // the head's wire slot allows about +-60 degrees
+// How far the head may turn. The wire slot allows about +-65 degrees, but the wire bundle uses some of
+// that, so stay inside +-45. If the head still hits the end of its travel, narrow these further.
+const int HEAD_MIN = 45, HEAD_MAX = 135;
 
 // --------------------------- screen layout ---------------------------
 const int SCR_W = 320;
@@ -108,7 +111,7 @@ void setDefaults() {
   cfg.mouth = 1; cfg.blinkSec = 5;
   cfg.idleExpr = EX_NORMAL; cfg.focusExpr = EX_FOCUS;
   cfg.sound = true; cfg.lookAround = true; cfg.lookRange = 30; cfg.headSpeed = 5; cfg.sleepMin = 10;
-  cfg.touchDrop = 150;
+  cfg.touchDrop = 200;
   cfg.phoneMin = 150; cfg.phoneMax = 350; cfg.chargeMA = 200; cfg.scaleFactor = 380.87f; cfg.chargeMode = 0;
   cfg.rx[EV_PLACED]    = {EX_HAPPY,     SN_CHIRP,  MV_WIGGLE,    1500};
   cfg.rx[EV_START]     = {EX_HAPPY,     SN_HAPPY,  MV_NONE,      1200};
@@ -146,7 +149,10 @@ char msgBuf[40] = ""; unsigned long msgUntil = 0;
 int shownBarSig = -1;
 
 // sensors
-float grams = 0; bool hxOk = false, hxFirst = true; unsigned long hxLastT = 0;
+float grams = 0; bool hxOk = false, hxFirst = true, hxTared = false; unsigned long hxLastT = 0;
+int hxGood = 0, hxBad = 0;   // counts of believable / junk readings in a row
+int hxHistN = 0;
+float hxPrevG = 0, hxWobble = 0;   // average change between readings: ~0.1 g with dock power, tens of g without
 int currentOffset = 0; float currentMA = 0; unsigned long currentT = 0;
 bool chargingOn = true, chargingDetected = false; unsigned long chargeLockUntil = 0, highCurrentT = 0, noChargeT = 0;
 unsigned long phoneInT = 0, phoneOutT = 0;
@@ -159,6 +165,7 @@ unsigned long pressStart = 0, lastTapT = 0, touchT = 0; int tapCount = 0;
 
 // head
 int servoPos = 90, servoTarget = 90, restAngle = 90;
+float servoPosF = 90, servoVel = 0; int lastServoUs = -1;
 bool servoEnabled = true, holdAway = false;
 unsigned long lastServoStep = 0, nextLookT = 0, settledT = 0, boopT = 0, boopCooldown = 0; int boopHits = 0;
 struct Step { int16_t angle; uint16_t ms; };
@@ -247,7 +254,7 @@ void configFromJson(JsonDocument& d) {
   if (!b.isNull()) {
     cfg.sound = b["sound"] | cfg.sound;
     cfg.lookAround = b["lookAround"] | cfg.lookAround;
-    cfg.lookRange = constrain((int)(b["lookRange"] | (int)cfg.lookRange), 5, 60);
+    cfg.lookRange = constrain((int)(b["lookRange"] | (int)cfg.lookRange), 5, 45);
     cfg.headSpeed = constrain((int)(b["headSpeed"] | (int)cfg.headSpeed), 1, 10);
     cfg.sleepMin = constrain((int)(b["sleepMin"] | (int)cfg.sleepMin), 0, 240);
     cfg.touchDrop = constrain((int)(b["touch"] | (int)cfg.touchDrop), 20, 1500);
@@ -296,7 +303,7 @@ void applyConfig() {
   uint8_t r = (cfg.bgColor >> 16) & 0xFF, g = (cfg.bgColor >> 8) & 0xFF, b = cfg.bgColor & 0xFF;
   float lum = (0.299f * r + 0.587f * g + 0.114f * b) / 255.0f;
   text565 = lum > 0.55f ? 0x0000 : tft.color565(205, 210, 205);   // readable on any background
-  if (hxOk) scale.set_scale(cfg.scaleFactor);
+  scale.set_scale(cfg.scaleFactor);
   static uint32_t lastBg = 0xFFFFFFFF;
   if (cfg.bgColor != lastBg) { tft.fillScreen(bg565); lastBg = cfg.bgColor; }   // full clear only when the background changes
   faceDirty = true; barsDirty = true;
@@ -528,12 +535,12 @@ void addStep(int a, int ms) { if (mqLen < 8) { mq[mqLen].angle = a; mq[mqLen].ms
 void startMove(uint8_t mv) {
   mqLen = 0; mqIdx = 0; mqWaiting = false;
   switch (mv) {
-    case MV_SHAKE:      addStep(65, 120); addStep(115, 120); addStep(65, 120); addStep(115, 120); addStep(90, 0); break;
+    case MV_SHAKE:      addStep(70, 120); addStep(110, 120); addStep(70, 120); addStep(110, 120); addStep(90, 0); break;
     case MV_WIGGLE:     addStep(80, 60); addStep(100, 60); addStep(80, 60); addStep(100, 60); addStep(90, 0); break;
-    case MV_TURN_AWAY:  addStep(150, 1500); break;
-    case MV_LOOK_LEFT:  addStep(45, 1200); addStep(90, 0); break;
-    case MV_LOOK_RIGHT: addStep(135, 1200); addStep(90, 0); break;
-    case MV_SWEEP:      addStep(35, 300); addStep(145, 300); addStep(90, 0); break;
+    case MV_TURN_AWAY:  addStep(HEAD_MAX, 1500); break;
+    case MV_LOOK_LEFT:  addStep(HEAD_MIN, 1200); addStep(90, 0); break;
+    case MV_LOOK_RIGHT: addStep(HEAD_MAX, 1200); addStep(90, 0); break;
+    case MV_SWEEP:      addStep(HEAD_MIN, 300); addStep(HEAD_MAX, 300); addStep(90, 0); break;
     default: break;
   }
 }
@@ -541,7 +548,7 @@ void startMove(uint8_t mv) {
 bool moving() { return mqIdx < mqLen; }
 
 void moveUpdate() {
-  if (!moving()) { servoTarget = holdAway ? 150 : restAngle; return; }
+  if (!moving()) { servoTarget = holdAway ? HEAD_MAX : restAngle; return; }
   servoTarget = mq[mqIdx].angle;
   if (servoPos == constrain(servoTarget, HEAD_MIN, HEAD_MAX)) {
     if (!mqWaiting) { mqWaiting = true; mqStepT = tnow; }
@@ -550,14 +557,31 @@ void moveUpdate() {
 }
 
 void servoUpdate() {
-  if (!servoEnabled) return;
-  unsigned long iv = 22 - 2 * constrain((int)cfg.headSpeed, 1, 10);   // gentle steps limit current spikes
-  if (tnow - lastServoStep < iv) return;
+  // Smooth, natural motion: speeds up gently, slows down as it arrives (ease in and out),
+  // and writes in microseconds for about 0.1-degree resolution instead of whole-degree hops.
+  if (!servoEnabled) { lastServoStep = tnow; return; }
+  unsigned long dt = tnow - lastServoStep;
+  if (dt < 10) return;
   lastServoStep = tnow;
-  int t = constrain(servoTarget, HEAD_MIN, HEAD_MAX);
-  if (servoPos < t) servoPos++;
-  else if (servoPos > t) servoPos--;
-  neck.write(servoPos);
+  if (dt > 60) dt = 60;                                     // after a pause (like a sound), don't jump
+  float maxSpeed = 40.0f + 26.0f * constrain((int)cfg.headSpeed, 1, 10);   // 66 to 300 degrees per second
+  float accel = maxSpeed * 6.0f;                            // reaches full speed in about 1/6 s
+  float t = constrain(servoTarget, HEAD_MIN, HEAD_MAX);
+  float err = t - servoPosF;
+  float dts = dt / 1000.0f;
+  // slow down early enough to stop on target: v^2 = 2 a d
+  float stopSpeed = sqrtf(2.0f * accel * fabsf(err));
+  float want = (err > 0 ? 1 : -1) * fminf(maxSpeed, stopSpeed);
+  if (servoVel < want) servoVel = fminf(want, servoVel + accel * dts);
+  else                 servoVel = fmaxf(want, servoVel - accel * dts);
+  float next = servoPosF + servoVel * dts;
+  bool passed = (err > 0 && next >= t) || (err < 0 && next <= t);   // would cross the target this step
+  if (passed || (fabsf(t - next) < 0.3f && fabsf(servoVel) < 20.0f)) { servoPosF = t; servoVel = 0; }
+  else servoPosF = next;
+  // same 544-2400 us range as neck.write(), so the feedback calibration still matches
+  int us = 544 + (int)lroundf(servoPosF * (2400 - 544) / 180.0f);
+  if (us != lastServoUs) { neck.writeMicroseconds(us); lastServoUs = us; }
+  servoPos = (int)lroundf(servoPosF);
 }
 
 void lookAround() {
@@ -633,11 +657,26 @@ void updateCurrent() {
 }
 
 void updateScale() {
+  // A disconnected or faulty scale gives junk: stuck at 0, -1, or the very top/bottom of the range.
+  // Only trust the scale after several believable readings in a row, and drop it after a few junk ones.
   if (scale.is_ready()) {
-    float g = scale.get_units(1);
-    grams = hxFirst ? g : grams * 0.6f + g * 0.4f;
-    hxFirst = false; hxOk = true; hxLastT = tnow;
-  } else if (tnow - hxLastT > 1500) hxOk = false;
+    long raw = scale.read();
+    bool junk = (raw == 0 || raw == -1 || raw >= 8388000 || raw <= -8388000);
+    if (junk) { hxGood = 0; if (++hxBad >= 3) { hxOk = false; hxTared = false; hxFirst = true; hxHistN = 0; } }
+    else {
+      hxBad = 0;
+      if (hxGood < 10) hxGood++;
+      if (hxGood >= 5) {
+        if (!hxTared) { scale.tare(10); hxTared = true; hxFirst = true; }   // newly connected: zero it first
+        float g = (raw - scale.get_offset()) / scale.get_scale();
+        hxWobble = hxFirst ? 0 : hxWobble * 0.9f + fabs(g - hxPrevG) * 0.1f; hxPrevG = g;
+        if (!hxFirst && fabs(g - grams) > 3000) g = grams;              // ignore a single wild spike
+        grams = hxFirst ? g : grams * 0.35f + g * 0.65f;
+        hxFirst = false; hxOk = true;
+      }
+      hxLastT = tnow;
+    }
+  } else if (tnow - hxLastT > 1500) { hxOk = false; hxGood = 0; hxTared = false; hxFirst = true; hxHistN = 0; }
 
   // slow auto-zero while the tray sits empty and steady
   if (hxOk && state == ST_IDLE && !phonePresent && fabs(grams) < 25) {
@@ -651,14 +690,19 @@ void updateScale() {
 void onPhonePlaced();
 void onPhoneRemoved();
 
+float inLo = 0, inHi = 0;   // weight range seen while a phone is being confirmed
 void updatePhone() {
   bool in  = hxOk ? (grams >= cfg.phoneMin && grams <= cfg.phoneMax) : chargingDetected;
   bool out = hxOk ? (grams < cfg.phoneMin / 2.0f) : !chargingDetected;
   if (!phonePresent) {
-    if (in) { if (!phoneInT) phoneInT = tnow; if (tnow - phoneInT > 800) { phonePresent = true; phoneInT = 0; onPhonePlaced(); } }
-    else phoneInT = 0;
+    // A real phone gives a steady weight; an unpowered dock's random noise never holds still.
+    if (in) {
+      if (!phoneInT || (hxOk && fabs(grams - inLo) > 30) || (hxOk && fabs(grams - inHi) > 30)) { phoneInT = tnow; inLo = inHi = grams; }
+      inLo = fminf(inLo, grams); inHi = fmaxf(inHi, grams);
+      if (tnow - phoneInT > 400) { phonePresent = true; phoneInT = 0; onPhonePlaced(); }
+    } else phoneInT = 0;
   } else {
-    if (out) { if (!phoneOutT) phoneOutT = tnow; if (tnow - phoneOutT > 800) { phonePresent = false; phoneOutT = 0; onPhoneRemoved(); } }
+    if (out) { if (!phoneOutT) phoneOutT = tnow; if (tnow - phoneOutT > 400) { phonePresent = false; phoneOutT = 0; onPhoneRemoved(); } }
     else phoneOutT = 0;
   }
 }
@@ -678,7 +722,8 @@ void updateCharging() {
   bool shouldCharge = chargingOn && phonePresent && hxOk && (state == ST_READY || (state == ST_FOCUS && !phoneAway));
   if (shouldCharge && !chargingDetected) {
     if (!noChargeT) noChargeT = tnow;
-    if (tnow - noChargeT > 20000) { setMsg("Center phone on the pad", 4000); noChargeT = tnow; }
+    bool dockPowered = hxOk && hxWobble < 8;   // steady scale = the dock has power
+    if (tnow - noChargeT > 20000) { if (dockPowered) setMsg("Center phone on the pad", 4000); noChargeT = tnow; }
   } else noChargeT = 0;
 }
 
@@ -732,10 +777,10 @@ void onPhoneRemoved() {
 void updateState() {
   switch (state) {
     case ST_IDLE:
-      if (cfg.sleepMin > 0 && !sleeping && tnow - lastInteraction > (unsigned long)cfg.sleepMin * 60000UL) sleeping = true;
+      if (cfg.sleepMin > 0 && !sleeping && (long)(millis() - lastInteraction) > (long)(cfg.sleepMin * 60000UL)) sleeping = true;
       break;
     case ST_READY:
-      if (!cfg.tapToStart && tnow - stateT > 3000) enterState(ST_FOCUS);
+      if (!cfg.tapToStart && (long)(millis() - stateT) > 3000) enterState(ST_FOCUS);
       break;
     case ST_FOCUS:
       if ((long)(tnow - endT) >= 0) {
@@ -925,13 +970,18 @@ void setup() {
   SPI.begin(PIN_TFT_SCK, -1, PIN_TFT_MOSI, PIN_TFT_CS);   // keeps GPIO21 free for DC
   tft.init(240, 320);
   tft.setRotation(1);
+  tft.fillScreen(ST77XX_BLACK);   // clear the random startup pixels right away
+  tft.setTextColor(0x8410); tft.setTextSize(2);
+  tft.setCursor(112, 112); tft.print("waking up");   // shown while the scale zeroes
   pink565 = tft.color565(255, 105, 150);
   tear565 = tft.color565(90, 170, 255);
   break565 = tft.color565(120, 220, 120);
 
   // dock sensors
   scale.begin(PIN_HX_DT, PIN_HX_SCK);
-  if (scale.wait_ready_timeout(1500)) { hxOk = true; scale.set_scale(cfg.scaleFactor); scale.tare(15); hxLastT = millis(); }
+  pinMode(PIN_HX_DT, INPUT_PULLUP);   // unplugged scale now reads "not ready" instead of random noise
+  scale.set_scale(cfg.scaleFactor);
+  if (scale.wait_ready_timeout(1500)) { hxOk = true; hxGood = 5; scale.tare(15); hxTared = true; hxLastT = millis(); }
   zeroCurrent();
   applyConfig();
 
@@ -954,8 +1004,15 @@ void setup() {
   Serial.println("Sprout is awake");
 }
 
+bool dbg = false; unsigned long dbgT = 0;
 void loop() {
   tnow = millis();
+  while (Serial.available()) { if (Serial.read() == 'd') { dbg = !dbg; Serial.println(dbg ? "debug ON" : "debug OFF"); } }
+  if (dbg && tnow - dbgT > 250) {
+    dbgT = tnow;
+    Serial.printf("t=%5.1fs  weight=%7.1f g  wobble=%5.1f  scaleOK=%d  current=%4d mA  phone=%d  state=%d\n",
+                  tnow / 1000.0, grams, hxWobble, hxOk, (int)currentMA, phonePresent, (int)state);
+  }
 
   updateTouch();
   updateScale();
@@ -981,6 +1038,6 @@ void loop() {
 
   if (wifiOn) {
     server.handleClient();
-    if (tnow - webLastT > 600000UL) { wifiStop(); setMsg("Wi-Fi off", 2500); }   // 10 min with no app activity
+    if ((long)(millis() - webLastT) > 600000L) { wifiStop(); setMsg("Wi-Fi off", 2500); }   // 10 min with no app activity
   }
 }
